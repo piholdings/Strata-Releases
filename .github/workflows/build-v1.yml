@@ -34,6 +34,7 @@ jobs:
           $pkg | Add-Member -NotePropertyName author -NotePropertyValue 'Pi Holdings'
           $pkg | Add-Member -NotePropertyName build -NotePropertyValue ([ordered]@{
             appId = 'app.strata.memorycompanion'; productName = 'Strata'; electronVersion = '45.5.0'
+            publish = @{ provider = 'generic'; url = 'https://mcramutil.com/downloads/' }
             artifactName = $asset; directories = @{ output = '../dist' }
             win = @{ target = 'nsis'; icon = 'assets/strata.ico'; requestedExecutionLevel = 'asInvoker' }
             nsis = @{ oneClick = $true; perMachine = $false; allowElevation = $false; installerIcon = 'assets/strata.ico'; uninstallerIcon = 'assets/strata.ico' }
