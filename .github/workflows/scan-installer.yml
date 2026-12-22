@@ -38,3 +38,28 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Defender scan returned $LASTEXITCODE" }
           if (!(Test-Path $file) -or (Get-FileHash $file).Hash -ne $hash) { throw 'Installer changed during scanning' }
           "Microsoft Defender detected no threats. SHA-256: $hash. Security intelligence: $($status.AntivirusSignatureVersion). Scan finished: $([datetime]::UtcNow.ToString('u'))." | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY
+      - name: Check the final installer with VirusTotal
+        shell: pwsh
+        env:
+          EXPECTED_HASH: ${{ inputs.sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $file = Join-Path $env:RUNNER_TEMP 'Strata-installer.exe'
+          if ((Get-FileHash $file).Hash -ne $env:EXPECTED_HASH) { throw 'Checksum changed before VirusTotal submission' }
+          $bin = Join-Path $env:RUNNER_TEMP 'sigcheck64.exe'
+          Invoke-WebRequest 'https://live.sysinternals.com/sigcheck64.exe' -OutFile $bin
+          $sig = Get-AuthenticodeSignature $bin
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation,') { throw 'Could not verify the Microsoft Sigcheck download' }
+          for ($i = 0; $i -lt 10; $i++) {
+            $mode = if ($i -eq 0) { '-vs' } else { '-v' }
+            $output = (& $bin -accepteula -nobanner -vt $mode $file 2>&1 | Out-String)
+            Write-Host $output
+            if ($output -match 'VT detection:\s*(\d+)\s*/\s*(\d+)' -and [int]$Matches[2] -gt 0) {
+              if ([int]$Matches[1] -ne 0) { throw 'VirusTotal reported one or more detections' }
+              "VirusTotal: $($Matches[1])/$($Matches[2]) detections. Report: https://www.virustotal.com/gui/file/$env:EXPECTED_HASH" >> $env:GITHUB_STEP_SUMMARY
+              exit 0
+            }
+            if ($output -match 'failed|denied|too large|unable to|forbidden') { throw 'VirusTotal lookup or submission failed' }
+            Start-Sleep -Seconds 45
+          }
+          throw 'VirusTotal did not return a completed result'
