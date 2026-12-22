@@ -1,0 +1,40 @@
+name: Scan Windows release installer
+on:
+  workflow_dispatch:
+    inputs:
+      asset_id:
+        description: GitHub release asset ID in this repository
+        required: true
+      sha256:
+        description: Expected SHA-256 of the installer
+        required: true
+permissions:
+  contents: read
+jobs:
+  defender:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - name: Verify the installer and scan with Microsoft Defender
+        shell: pwsh
+        env:
+          ASSET_ID: ${{ inputs.asset_id }}
+          EXPECTED_HASH: ${{ inputs.sha256 }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:ASSET_ID -notmatch '^\d+$' -or $env:EXPECTED_HASH -notmatch '^[a-fA-F0-9]{64}$') { throw 'Invalid asset ID or SHA-256' }
+          $url = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/releases/assets/$env:ASSET_ID"
+          $file = Join-Path $env:RUNNER_TEMP 'Strata-installer.exe'
+          Invoke-WebRequest -Uri $url -Headers @{ Accept = 'application/octet-stream'; Authorization = "Bearer $env:GH_TOKEN" } -OutFile $file
+          $hash = (Get-FileHash -Algorithm SHA256 $file).Hash.ToLowerInvariant()
+          if ($hash -ne $env:EXPECTED_HASH) { throw "Installer checksum mismatch: $hash" }
+          $scanner = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
+          & $scanner -SignatureUpdate
+          if ($LASTEXITCODE -ne 0) { throw "Defender signature update returned $LASTEXITCODE" }
+          $status = Get-MpComputerStatus
+          if (!$status.AntivirusEnabled -or $status.DefenderSignaturesOutOfDate) { throw 'Defender or its definitions are unavailable' }
+          & $scanner -Scan -ScanType 3 -File $file -DisableRemediation
+          if ($LASTEXITCODE -ne 0) { throw "Defender scan returned $LASTEXITCODE" }
+          if (!(Test-Path $file) -or (Get-FileHash $file).Hash -ne $hash) { throw 'Installer changed during scanning' }
+          "Microsoft Defender detected no threats. SHA-256: $hash. Security intelligence: $($status.AntivirusSignatureVersion). Scan finished: $([datetime]::UtcNow.ToString('u'))." | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY
