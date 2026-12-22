@@ -1,0 +1,77 @@
+name: Build Strata v1.0
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Package, install, verify and scan Strata v1.0
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $asset = 'Strata-v1.0-windows-x64.exe'
+          $source = 'https://github.com/piholdings/Strata-Releases/releases/download/v0.1.0/Strata-0.1.0-windows-x64.exe'
+          Invoke-WebRequest $source -OutFile baseline.exe
+          if ((Get-FileHash baseline.exe).Hash -ne '8dadac0680db2656ded8ce38330b0050e47a6057e7f10d9f12c8ad4b4ac730a7') { throw 'Original package checksum mismatch' }
+          7z x -oouter baseline.exe '$PLUGINSDIR/app-64.7z' | Out-Host
+          if ($LASTEXITCODE) { throw 'Could not unpack installer' }
+          7z x -ostage 'outer/$PLUGINSDIR/app-64.7z' 'resources/app.asar' | Out-Host
+          if ($LASTEXITCODE) { throw 'Could not unpack runtime' }
+          npm install --no-audit --no-fund --prefix tooling @electron/asar@4.3.4 electron-builder@26.18.0
+          if ($LASTEXITCODE) { throw 'Packaging tools unavailable' }
+          & ./tooling/node_modules/.bin/asar.cmd extract stage/resources/app.asar app
+          if ($LASTEXITCODE) { throw 'Could not unpack application' }
+          $pkg = Get-Content app/package.json -Raw | ConvertFrom-Json
+          if ($pkg.version -ne '0.1.0' -or $pkg.name -ne 'strata-memory-companion') { throw 'Unexpected original application' }
+          $pkg.version = '1.0.0'
+          $pkg | Add-Member -NotePropertyName author -NotePropertyValue 'Pi Holdings'
+          $pkg | Add-Member -NotePropertyName build -NotePropertyValue ([ordered]@{
+            appId = 'app.strata.memorycompanion'; productName = 'Strata'; electronVersion = '45.5.0'
+            artifactName = $asset; directories = @{ output = '../dist' }
+            win = @{ target = 'nsis'; icon = 'assets/strata.ico'; requestedExecutionLevel = 'asInvoker' }
+            nsis = @{ oneClick = $true; perMachine = $false; allowElevation = $false; installerIcon = 'assets/strata.ico'; uninstallerIcon = 'assets/strata.ico' }
+          })
+          $pkg | ConvertTo-Json -Depth 8 | Set-Content app/package.json -Encoding utf8NoBOM
+          $ui = Get-Content app/src/ui/index.html -Raw
+          if (!$ui.Contains('<strong>Strata</strong>')) { throw 'Unexpected dashboard markup' }
+          $ui.Replace('<strong>Strata</strong>', '<strong>Strata v1.0</strong>').Replace('<title>Strata ·','<title>Strata v1.0 ·') | Set-Content app/src/ui/index.html -Encoding utf8NoBOM
+          & ./tooling/node_modules/.bin/electron-builder.cmd --projectDir app --win nsis --x64 --publish never
+          if ($LASTEXITCODE) { throw 'Packaging failed' }
+          $installer = (Resolve-Path "dist/$asset").Path
+          $info = (Get-Item $installer).VersionInfo
+          if ($info.ProductVersion -notmatch '^1\.0($|\.)') { throw "Wrong installer version $($info.ProductVersion)" }
+          $process = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Installer returned $($process.ExitCode)" }
+          $keys = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
+          $entry = @($keys | Where-Object { $_.DisplayName -match '^Strata($| )' -and $_.DisplayVersion -match '^1\.0($|\.)' })
+          if ($entry.Count -ne 1) { throw 'Strata v1.0 was not registered as a per-user installation' }
+          $installed = (Get-ChildItem "$env:LOCALAPPDATA/Programs" -Recurse -Filter Strata.exe | Select-Object -First 1).FullName
+          if (!$installed -or (Get-Item $installed).VersionInfo.ProductVersion -notmatch '^1\.0($|\.)') { throw 'Wrong installed version' }
+          & ./tooling/node_modules/.bin/asar.cmd extract "$(Split-Path $installed)/resources/app.asar" installed-app
+          if ($LASTEXITCODE -or (Get-Content installed-app/package.json -Raw | ConvertFrom-Json).version -ne '1.0.0') { throw 'Incorrect runtime package' }
+          if (!(Select-String -Quiet -SimpleMatch '<strong>Strata v1.0</strong>' installed-app/src/ui/index.html)) { throw 'Incorrect dashboard version' }
+          Get-Process Strata -ErrorAction SilentlyContinue | Stop-Process
+          $scanner = Join-Path $env:ProgramFiles 'Windows Defender/MpCmdRun.exe'
+          & $scanner -SignatureUpdate
+          if ($LASTEXITCODE -ne 0) { throw 'Defender signature update failed' }
+          $status = Get-MpComputerStatus
+          if (!$status.AntivirusEnabled -or $status.DefenderSignaturesOutOfDate) { throw 'Defender unavailable' }
+          & $scanner -Scan -ScanType 3 -File $installer -DisableRemediation
+          if ($LASTEXITCODE -ne 0) { throw 'Defender reported a detection or scan error' }
+          $hash = (Get-FileHash $installer).Hash.ToLowerInvariant()
+          "$hash *$asset" | Set-Content "dist/$asset.sha256" -Encoding ascii
+          "$asset verified after installation on Windows. SHA-256: $hash. Microsoft Defender detected no threats. Signature version: $($status.AntivirusSignatureVersion)." | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY
+          @"
+          Strata v1.0 for Windows x64, published by Pi Holdings. Records memory usage for Prism Launcher sessions, marks stutters, and compares saved timelines. Installs for the current Windows user. The installer is unsigned. Windows may show a SmartScreen prompt.
+
+          SHA-256: $hash
+          "@ | Set-Content notes.txt
+          gh release create v1.0 "$installer" "dist/$asset.sha256" --draft --repo "$env:GITHUB_REPOSITORY" --title 'Strata v1.0' --notes-file notes.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to stage the release' }
